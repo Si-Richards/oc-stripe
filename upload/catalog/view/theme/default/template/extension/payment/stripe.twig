@@ -1,5 +1,4 @@
-<link rel="stylesheet" href="{{ css_url|e('html_attr') }}">
-<div class="vh-stripe" data-order="{{ order_id|e('html_attr') }}" data-key="{{ payment_stripe_public_key|e('html_attr') }}" data-csrf="{{ csrf|e('html_attr') }}" data-prepare="{{ prepare_url|replace({'&amp;':'&'})|e('html_attr') }}" data-status="{{ status_url|replace({'&amp;':'&'})|e('html_attr') }}" data-return="{{ return_url|replace({'&amp;':'&'})|e('html_attr') }}">
+<div class="vh-stripe" data-css="catalog/view/theme/default/stylesheet/stripe.css?v=2.0.1" data-order="{{ order_id|e('html_attr') }}" data-key="{{ payment_stripe_public_key|e('html_attr') }}" data-csrf="{{ csrf|e('html_attr') }}" data-prepare="{{ prepare_url|replace({'&amp;':'&'})|e('html_attr') }}" data-status="{{ status_url|replace({'&amp;':'&'})|e('html_attr') }}" data-return="{{ return_url|replace({'&amp;':'&'})|e('html_attr') }}">
   <div class="vh-stripe-heading">Secure payment</div>
   <p class="vh-stripe-description">Pay securely with Stripe. Your card details are never stored by this store.</p>
   {% if test_mode %}<p class="vh-stripe-test">Test mode — use Stripe test cards only.</p>{% endif %}
@@ -10,7 +9,6 @@
     <p class="vh-stripe-message" role="status" aria-live="polite">Loading secure payment form…</p>
   </form>
 </div>
-<script src="https://js.stripe.com/v3/"></script>
 <script>
 (function () {
   'use strict';
@@ -23,6 +21,70 @@
   var check = root.querySelector('.vh-stripe-check');
   var message = root.querySelector('.vh-stripe-message');
   var stripe, elements, busy = false;
+
+  // OpenCart inserts this fragment using jQuery.html(). Load assets through
+  // the document head rather than relying on script/link execution order.
+  function loadStylesheet() {
+    if (document.getElementById('vh-stripe-stylesheet')) return;
+    var link = document.createElement('link');
+    link.id = 'vh-stripe-stylesheet';
+    link.rel = 'stylesheet';
+    link.href = new URL(root.dataset.css, window.location.href).href;
+    link.addEventListener('error', function () {
+      console.warn('VoiceHost Stripe: checkout stylesheet could not be loaded.');
+      link.remove();
+    }, {once: true});
+    document.head.appendChild(link);
+  }
+
+  function loadStripe() {
+    if (typeof window.Stripe === 'function') return Promise.resolve(window.Stripe);
+    if (window.__voicehostStripeLoader) return window.__voicehostStripeLoader;
+    var script = document.createElement('script');
+    script.src = 'https://js.stripe.com/v3/';
+    script.async = true;
+    var promise = new Promise(function (resolve, reject) {
+      var timer, poll, finished = false;
+      function finish(error) {
+        if (finished) return;
+        finished = true;
+        clearTimeout(timer);
+        clearInterval(poll);
+        script.removeEventListener('load', onLoad);
+        script.removeEventListener('error', onError);
+        if (error) {
+          script.remove();
+          reject(error);
+        } else {
+          resolve(window.Stripe);
+        }
+      }
+      function onLoad() {
+        if (typeof window.Stripe === 'function') finish();
+      }
+      function onError() {
+        if (typeof window.Stripe === 'function') finish();
+        else finish(new Error('Unable to load Stripe.js. Check your browser or network settings and refresh checkout.'));
+      }
+      script.addEventListener('load', onLoad);
+      script.addEventListener('error', onError);
+      poll = setInterval(onLoad, 100);
+      timer = setTimeout(function () {
+        finish(new Error('Stripe.js did not become ready. Refresh checkout or contact us.'));
+      }, 15000);
+      try {
+        document.head.appendChild(script);
+        onLoad();
+      } catch (_) {
+        onError();
+      }
+    });
+    window.__voicehostStripeLoader = promise;
+    promise.catch(function () {
+      if (window.__voicehostStripeLoader === promise) delete window.__voicehostStripeLoader;
+    });
+    return promise;
+  }
   function say(text, error) {
     message.textContent = text || '';
     message.classList.toggle('vh-stripe-error', !!error);
@@ -97,9 +159,11 @@
   });
   async function initialise() {
     try {
-      if (typeof window.Stripe !== 'function') throw new Error('Stripe.js unavailable');
-      stripe = window.Stripe(root.dataset.key);
+      var Stripe = await loadStripe();
+      if (!root.isConnected) return;
+      stripe = Stripe(root.dataset.key);
       var result = await request(root.dataset.prepare);
+      if (!root.isConnected) return;
       if (result.success) { window.location.assign(result.success); return; }
       if (result.pending) { pending(); return; }
       if (result.error || !result.client_secret) throw new Error(result.error || 'Payment unavailable.');
@@ -122,6 +186,7 @@
       say(error.message || 'Unable to initialise payment.', true);
     }
   }
+  loadStylesheet();
   initialise();
 }());
 </script>
