@@ -8,6 +8,8 @@ composer install --no-dev --prefer-dist --no-interaction --no-scripts
 php -r 'require "build/vendor/autoload.php"; if (\Stripe\Stripe::VERSION !== "22.1.0") exit(1);'
 find upload -type f -name '*.php' -print0 | xargs -0 -n1 php -l
 php tests/amount.php
+php tests/reconciliation.php
+composer audit --locked --no-dev
 mkdir -p dist
 stage="$(mktemp -d)"
 trap 'rm -rf "$stage"' EXIT

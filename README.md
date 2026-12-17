@@ -10,7 +10,7 @@ Requirements: PHP 8.4 CLI with curl, mbstring and JSON, Composer 2, zip/unzip. F
 bash scripts/build.sh
 ```
 
-The output is `dist/stripe.ocmod.zip`, including the official Stripe PHP SDK pinned to 22.1.0 (SDK supplies its API version). The GitHub source ZIP is NOT an installer. No Composer is needed on the production server. The installer has an upload/ root; no OCMOD XML is needed for this standalone extension.
+GitHub Actions also builds and uploads the installer as an artifact on branch pushes. The output is `dist/stripe.ocmod.zip`, including the official Stripe PHP SDK pinned to 22.1.0 (SDK supplies its API version). The GitHub source ZIP is NOT an installer. No Composer is needed on the production server. The installer has an upload/ root; no OCMOD XML is needed for this standalone extension.
 
 1. Back up the database, installed extension and OpenCart storage. Reconcile outstanding legacy Stripe orders in the dashboard before upgrade; the old module did not maintain a reliable payment ledger.
 2. Disable Stripe in OpenCart and deploy on staging first. Install the new archive through Extensions > Installer. If overwriting is blocked, deploy the archive's upload/ contents using an administrator account, preserving configuration and file ownership. Do not uninstall/reinstall simply to upgrade.

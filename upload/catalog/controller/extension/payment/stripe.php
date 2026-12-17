@@ -10,9 +10,10 @@ class ControllerExtensionPaymentStripe extends Controller {
             $this->session->data['voicehost_stripe_csrf'] = bin2hex(random_bytes(32));
         }
         $data['csrf'] = $this->session->data['voicehost_stripe_csrf'];
+        $data['order_id'] = (int)($this->session->data['order_id'] ?? 0);
         $data['prepare_url'] = $this->url->link('extension/payment/stripe/prepare', '', true);
         $data['status_url'] = $this->url->link('extension/payment/stripe/status', '', true);
-        $data['return_url'] = $this->url->link('extension/payment/stripe/complete', '', true);
+        $data['return_url'] = $this->url->link('extension/payment/stripe/complete', 'order_id=' . $data['order_id'], true);
         $data['css_url'] = rtrim(HTTPS_SERVER, '/') . '/catalog/view/theme/default/stylesheet/stripe.css';
         return $this->load->view('extension/payment/stripe', $data);
     }
@@ -65,6 +66,8 @@ class ControllerExtensionPaymentStripe extends Controller {
     private function authorizePost() {
         if (($this->request->server['REQUEST_METHOD'] ?? '') !== 'POST' ||
             empty($this->session->data['voicehost_stripe_csrf']) ||
+            empty($this->session->data['order_id']) ||
+            (string)$this->session->data['order_id'] !== (string)($this->request->server['HTTP_X_STRIPE_ORDER'] ?? '') ||
             !hash_equals($this->session->data['voicehost_stripe_csrf'], (string)($this->request->server['HTTP_X_STRIPE_CHECKOUT'] ?? ''))) {
             throw new RuntimeException('Invalid checkout request.');
         }
@@ -152,6 +155,9 @@ class ControllerExtensionPaymentStripe extends Controller {
             $lock = $this->model_extension_payment_stripe->lock($order_id);
             $order = $this->sessionOrder();
             $live = $this->liveMode();
+            if (strpos((string)$this->config->get('payment_stripe_' . ($live ? 'live' : 'test') . '_webhook_secret'), 'whsec_') !== 0) {
+                throw new RuntimeException('Webhook signing secret not configured.');
+            }
             $amount = VoiceHostStripe::amount($order);
             $row = $this->model_extension_payment_stripe->getPayment($order_id);
             if (!$row) {
@@ -242,7 +248,9 @@ class ControllerExtensionPaymentStripe extends Controller {
     // Stripe.js return URL: never trust query-string intent IDs or redirect_status.
     public function complete() {
         try {
-            if ($this->checkSessionPayment() === 'paid') {
+            if (!empty($this->session->data['order_id']) &&
+                (string)$this->session->data['order_id'] === (string)($this->request->get['order_id'] ?? '') &&
+                $this->checkSessionPayment() === 'paid') {
                 $this->response->redirect($this->successUrl());
                 return;
             }
