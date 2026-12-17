@@ -190,7 +190,8 @@ class ControllerExtensionPaymentStripe extends Controller {
                 $intent = $client->paymentIntents->create(array(
                     'amount' => (int)$row['amount'],
                     'currency' => $row['currency'],
-                    'payment_method_types' => array('card'),
+                    // Endive (2026-09-30+) rejects writable payment_method_types.
+                    'allowed_payment_method_types' => array('card'),
                     'capture_method' => 'automatic',
                     'description' => 'OpenCart order #' . $order_id,
                     'metadata' => array('vh_order_id' => (string)$order_id, 'vh_request_key' => $row['request_key'])
