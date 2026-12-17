@@ -84,7 +84,15 @@ class ControllerExtensionPaymentStripe extends Controller {
 
     private function logFailure($operation, $e, $order_id = 0) {
         // Never log payloads, credentials, client secrets, or exception messages.
-        $this->log->write('VoiceHost Stripe ' . $operation . ' failed; order=' . (int)$order_id . '; type=' . get_class($e));
+        $stripeCode = '';
+        if ($e instanceof \Stripe\Exception\ApiErrorException) {
+            $code = (string)$e->getStripeCode();
+            if (preg_match('/^[a-z0-9_]{1,80}$/D', $code)) {
+                $stripeCode = '; stripe_code=' . $code;
+            }
+        }
+        $this->log->write('VoiceHost Stripe ' . $operation . ' failed; order=' . (int)$order_id .
+            '; type=' . get_class($e) . '; source=' . basename($e->getFile()) . ':' . $e->getLine() . $stripeCode);
     }
 
     private function verifyBinding($intent, $row, $order) {
