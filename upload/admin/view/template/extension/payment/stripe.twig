@@ -54,7 +54,7 @@
 							<span data-toggle="tooltip" title="{{ entry_test_public_key_help }}">{{ entry_test_public_key }}</span>
 						</label>
 						<div class="col-sm-9">
-							<input type="text" name="payment_stripe_test_public_key" id="payment_stripe_test_public_key" value="{{ payment_stripe_test_public_key }}"
+							<input type="text" name="payment_stripe_test_public_key" id="payment_stripe_test_public_key" value="{{ payment_stripe_test_public_key|e('html_attr') }}"
 							 class="form-control" />
 							<small class="text-info">{{ entry_test_public_key_help }}</small>
 							{% if error_test_public_key %}
@@ -67,7 +67,7 @@
 							<span data-toggle="tooltip" title="{{ entry_test_secret_key_help }}">{{ entry_test_secret_key }}</span>
 						</label>
 						<div class="col-sm-9">
-							<input type="text" name="payment_stripe_test_secret_key" id="payment_stripe_test_secret_key" value="{{ payment_stripe_test_secret_key }}"
+							<input type="password" autocomplete="new-password" name="payment_stripe_test_secret_key" id="payment_stripe_test_secret_key" value="{{ payment_stripe_test_secret_key|e('html_attr') }}"
 							 class="form-control" />
 							<small class="text-info">{{ entry_test_secret_key_help }}</small>
 							{% if error_test_secret_key %}
@@ -80,7 +80,7 @@
 							<span data-toggle="tooltip" title="{{ entry_live_public_key_help }}">{{ entry_live_public_key }}</span>
 						</label>
 						<div class="col-sm-9">
-							<input type="text" name="payment_stripe_live_public_key" id="payment_stripe_live_public_key" value="{{ payment_stripe_live_public_key }}"
+							<input type="text" name="payment_stripe_live_public_key" id="payment_stripe_live_public_key" value="{{ payment_stripe_live_public_key|e('html_attr') }}"
 							 class="form-control" />
 							 <small class="text-info">{{ entry_live_public_key_help }}</small>
 							{% if error_live_public_key %}
@@ -93,12 +93,26 @@
 							<span data-toggle="tooltip" title="{{ entry_live_secret_key_help }}">{{ entry_live_secret_key }}</span>
 						</label>
 						<div class="col-sm-9">
-							<input type="text" name="payment_stripe_live_secret_key" id="payment_stripe_live_secret_key" value="{{ payment_stripe_live_secret_key }}"
+							<input type="password" autocomplete="new-password" name="payment_stripe_live_secret_key" id="payment_stripe_live_secret_key" value="{{ payment_stripe_live_secret_key|e('html_attr') }}"
 							 class="form-control" />
 							 <small class="text-info">{{ entry_live_secret_key_help }}</small>
 							{% if error_live_secret_key %}
 							<div class="text-danger">{{ error_live_secret_key }}</div>
 							{% endif %}
+						</div>
+					</div>
+					<div class="form-group">
+						<label class="control-label col-sm-3" for="payment_stripe_test_webhook_secret">Test webhook signing secret</label>
+						<div class="col-sm-9">
+							<input type="password" autocomplete="new-password" name="payment_stripe_test_webhook_secret" id="payment_stripe_test_webhook_secret" value="{{ payment_stripe_test_webhook_secret|e('html_attr') }}" class="form-control">
+						</div>
+					</div>
+					<div class="form-group">
+						<label class="control-label col-sm-3" for="payment_stripe_live_webhook_secret">Live webhook signing secret</label>
+						<div class="col-sm-9">
+							<input type="password" autocomplete="new-password" name="payment_stripe_live_webhook_secret" id="payment_stripe_live_webhook_secret" value="{{ payment_stripe_live_webhook_secret|e('html_attr') }}" class="form-control">
+							<p class="help-block">Register the HTTPS endpoint index.php?route=extension/payment/stripe/webhook in each Stripe environment. Subscribe to payment_intent.succeeded. Save settings once after upgrading to create the payment ledger.</p>
+							<p class="help-block">Keep test and live signing secrets separate. Do not delete the ledger when uninstalling.</p>
 						</div>
 					</div>
 					<div class="form-group required">

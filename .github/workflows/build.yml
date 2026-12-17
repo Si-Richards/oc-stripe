@@ -1,0 +1,36 @@
+name: Build and validate Stripe OCMOD
+on:
+  push:
+    branches: [main, 'feature/**']
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.4'
+          extensions: curl, mbstring
+          tools: composer:v2
+          coverage: none
+      - name: Build, lint and test
+        run: bash scripts/build.sh
+      - name: Validate checkout JavaScript
+        run: |
+          python3 - <<'PY'
+          import pathlib, re
+          source = pathlib.Path('upload/catalog/view/theme/default/template/extension/payment/stripe.twig').read_text()
+          scripts = re.findall(r'<script>(.*?)</script>', source, re.S)
+          assert len(scripts) == 1
+          pathlib.Path('/tmp/stripe-checkout.js').write_text(scripts[0])
+          PY
+          node --check /tmp/stripe-checkout.js
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stripe-ocmod
+          path: dist/stripe.ocmod.zip
+          if-no-files-found: error

@@ -1,229 +1,344 @@
 <?php
+require_once DIR_SYSTEM . 'library/voicehost_stripe.php';
+
 class ControllerExtensionPaymentStripe extends Controller {
+    public function index() {
+        $this->load->language('extension/payment/stripe');
+        $data['test_mode'] = !$this->liveMode();
+        $data['payment_stripe_public_key'] = (string)$this->config->get('payment_stripe_' . ($this->liveMode() ? 'live' : 'test') . '_public_key');
+        if (empty($this->session->data['voicehost_stripe_csrf'])) {
+            $this->session->data['voicehost_stripe_csrf'] = bin2hex(random_bytes(32));
+        }
+        $data['csrf'] = $this->session->data['voicehost_stripe_csrf'];
+        $data['order_id'] = (int)($this->session->data['order_id'] ?? 0);
+        $data['prepare_url'] = $this->url->link('extension/payment/stripe/prepare', '', true);
+        $data['status_url'] = $this->url->link('extension/payment/stripe/status', '', true);
+        $data['return_url'] = $this->url->link('extension/payment/stripe/complete', 'order_id=' . $data['order_id'], true);
+        $data['css_url'] = rtrim(HTTPS_SERVER, '/') . '/catalog/view/theme/default/stylesheet/stripe.css';
+        return $this->load->view('extension/payment/stripe', $data);
+    }
 
-	public function index() {
+    private function liveMode() {
+        return $this->config->get('payment_stripe_environment') === 'live';
+    }
 
-		$this->load->language('extension/payment/stripe');
+    private function sdk() {
+        $autoload = DIR_SYSTEM . 'library/voicehost_stripe_sdk/vendor/autoload.php';
+        if (!is_file($autoload)) {
+            throw new RuntimeException('Stripe SDK missing. Install the built OCMOD package.');
+        }
+        require_once $autoload;
+        if (!class_exists('\Stripe\StripeClient') || \Stripe\Stripe::VERSION !== '22.1.0') {
+            throw new RuntimeException('Stripe SDK version conflict.');
+        }
+    }
 
-		if ($this->request->server['HTTPS']) {
-			$data['store_url'] = HTTPS_SERVER;
-		} else {
-			$data['store_url'] = HTTP_SERVER;
-		}
+    private function client($live) {
+        $this->sdk();
+        $key = (string)$this->config->get('payment_stripe_' . ($live ? 'live' : 'test') . '_secret_key');
+        if (!preg_match('/^(sk|rk)_' . ($live ? 'live' : 'test') . '_/', $key)) {
+            throw new RuntimeException('Stripe credentials not configured.');
+        }
+        \Stripe\Stripe::setAppInfo('VoiceHost OpenCart Stripe', '2.0.0');
+        \Stripe\Stripe::setMaxNetworkRetries(2);
+        return new \Stripe\StripeClient($key);
+    }
 
-		if($this->config->get('payment_stripe_environment') == 'live') {
-			$data['payment_stripe_public_key'] = $this->config->get('payment_stripe_live_public_key');
-			$data['test_mode'] = false;
-		} else {
-			$data['payment_stripe_public_key'] = $this->config->get('payment_stripe_test_public_key');
-			$data['test_mode'] = true;
-		}
+    private function models() {
+        $this->load->model('extension/payment/stripe');
+        $this->load->model('checkout/order');
+    }
 
-		// get order info
-		$this->load->model('checkout/order');
-		$order_info = $this->model_checkout_order->getOrder($this->session->data['order_id']);
-		
-		// we will use this owner info to send Stripe from client side
-		$data['billing_details'] = array(
-										'name' => $order_info['payment_firstname'] . ' ' . $order_info['payment_lastname'],
-										'email' => $order_info['email'],
-										'address' => array(
-											'line1'	=> $order_info['payment_address_1'],
-											'line2'	=> $order_info['payment_address_2'],
-											'city'	=> $order_info['payment_city'],
-											'state'	=> $order_info['payment_zone'],
-											'postal_code' => $order_info['payment_postcode'],
-											'country' => $order_info['payment_iso_code_2']
-										)
-									);
+    private function sessionOrder() {
+        if (empty($this->session->data['order_id']) || empty($this->session->data['payment_method']['code']) ||
+            $this->session->data['payment_method']['code'] !== 'stripe') {
+            throw new RuntimeException('No active Stripe checkout.');
+        }
+        $order = $this->model_checkout_order->getOrder((int)$this->session->data['order_id']);
+        if (!$order || $order['payment_code'] !== 'stripe' ||
+            (int)$order['store_id'] !== (int)$this->config->get('config_store_id') ||
+            (int)$order['customer_id'] !== (int)$this->customer->getId()) {
+            throw new RuntimeException('Order does not belong to this checkout.');
+        }
+        return $order;
+    }
 
-		// get current language code for locale, this will let Stripe JS elements to know which languages to use for its own elements
-		$data['locale'] = $this->language->get('code');
+    private function authorizePost() {
+        if (($this->request->server['REQUEST_METHOD'] ?? '') !== 'POST' ||
+            empty($this->session->data['voicehost_stripe_csrf']) ||
+            empty($this->session->data['order_id']) ||
+            (string)$this->session->data['order_id'] !== (string)($this->request->server['HTTP_X_STRIPE_ORDER'] ?? '') ||
+            !hash_equals($this->session->data['voicehost_stripe_csrf'], (string)($this->request->server['HTTP_X_STRIPE_CHECKOUT'] ?? ''))) {
+            throw new RuntimeException('Invalid checkout request.');
+        }
+    }
 
-		// handles the XHR request for client side
-		$data['action'] = $this->url->link('extension/payment/stripe/confirm', 'format=json', true);
+    private function json($data, $code = 200) {
+        $this->response->addHeader('Content-Type: application/json; charset=utf-8');
+        $this->response->addHeader('Cache-Control: no-store');
+        if ($code !== 200) {
+            $this->response->addHeader('HTTP/1.1 ' . $code . ' ' . ($code === 400 ? 'Bad Request' : 'Service Unavailable'));
+        }
+        $this->response->setOutput(json_encode($data));
+    }
 
-		return $this->load->view('extension/payment/stripe', $data);
-	}
+    private function logFailure($operation, $e, $order_id = 0) {
+        // Never log payloads, credentials, client secrets, or exception messages.
+        $stripeCode = '';
+        if ($e instanceof \Stripe\Exception\ApiErrorException) {
+            $code = (string)$e->getStripeCode();
+            if (preg_match('/^[a-z0-9_]{1,80}$/D', $code)) {
+                $stripeCode = '; stripe_code=' . $code;
+            }
+        }
+        $this->log->write('VoiceHost Stripe ' . $operation . ' failed; order=' . (int)$order_id .
+            '; type=' . get_class($e) . '; source=' . basename($e->getFile()) . ':' . $e->getLine() . $stripeCode);
+    }
 
-	public function confirm(){
-		
-		$this->load->model('extension/payment/stripe');
-		$json = array('error' => 'Server did not get valid request to process');
+    private function verifyBinding($intent, $row, $order) {
+        if (!$order || $order['payment_code'] !== 'stripe' ||
+            (int)$order['order_id'] !== (int)$row['order_id'] ||
+            (int)$order['store_id'] !== (int)$row['store_id'] ||
+            (int)$row['store_id'] !== (int)$this->config->get('config_store_id') ||
+            (int)$row['amount'] !== VoiceHostStripe::amount($order) ||
+            strtolower($order['currency_code']) !== $row['currency'] ||
+            $intent->id !== $row['intent_id'] ||
+            (string)($intent->metadata->vh_order_id ?? '') !== (string)$row['order_id'] ||
+            (string)($intent->metadata->vh_request_key ?? '') !== $row['request_key'] ||
+            (bool)$intent->livemode !== (bool)$row['livemode'] ||
+            (int)$intent->amount !== (int)$row['amount'] ||
+            strtolower($intent->currency) !== $row['currency']) {
+            throw new RuntimeException('Payment/order mismatch.');
+        }
+    }
 
-		try{
+    // Caller holds the per-order database lock. All success paths use this method.
+    private function reconcile($intent, $row, $order) {
+        $this->verifyBinding($intent, $row, $order);
+        if ($intent->status !== 'succeeded') {
+            return false;
+        }
+        if ((int)$intent->amount_received !== (int)$row['amount']) {
+            throw new RuntimeException('Incorrect amount received.');
+        }
+        if ($row['state'] === 'paid') {
+            return true;
+        }
+        $comment = 'Stripe verified PaymentIntent: ' . $intent->id;
+        if ($this->model_extension_payment_stripe->hasHistory($row['order_id'], $comment)) {
+            $this->model_extension_payment_stripe->setState($row['order_id'], 'paid');
+            return true;
+        }
+        // Do not replay OpenCart stock/email/order-history side effects after a
+        // crash or overwrite an order already modified by another payment/admin.
+        if ($row['state'] !== 'pending' || (int)$order['order_status_id'] !== 0 ||
+            (int)$row['success_status_id'] <= 0) {
+            $this->model_extension_payment_stripe->setState($row['order_id'], 'review');
+            throw new RuntimeException('Captured payment requires manual reconciliation.');
+        }
+        $this->model_extension_payment_stripe->setState($row['order_id'], 'applying');
+        $this->model_checkout_order->addOrderHistory((int)$row['order_id'], (int)$row['success_status_id'], $comment, true);
+        if (!$this->model_extension_payment_stripe->hasHistory($row['order_id'], $comment)) {
+            throw new RuntimeException('Order history not recorded; manual reconciliation required.');
+        }
+        $this->model_extension_payment_stripe->setState($row['order_id'], 'paid');
+        return true;
+    }
 
-			if(!isset($this->session->data['order_id'])){
-				$this->model_extension_payment_stripe->log(__FILE__, __LINE__, "Session Data ", $this->session->data);
-				throw new Exception("Your order seems lost in session. We did not charge your payment. Please contact administrator for more information.");
-			}
+    private function successUrl() {
+        return str_replace('&amp;', '&', $this->url->link('checkout/success', '', true));
+    }
 
-			// retrieve json from POST body
-			$json_str = file_get_contents('php://input');
-			$json_obj = json_decode($json_str);
-			
-			// load stripe libraries
-			$this->initStripe();
+    public function prepare() {
+        $lock = null;
+        $order_id = 0;
+        try {
+            $this->authorizePost();
+            if (!$this->config->get('payment_stripe_status')) {
+                throw new RuntimeException('Stripe disabled.');
+            }
+            $this->models();
+            $order = $this->sessionOrder();
+            $order_id = (int)$order['order_id'];
+            $lock = $this->model_extension_payment_stripe->lock($order_id);
+            $order = $this->sessionOrder();
+            $live = $this->liveMode();
+            if (strpos((string)$this->config->get('payment_stripe_' . ($live ? 'live' : 'test') . '_webhook_secret'), 'whsec_') !== 0) {
+                throw new RuntimeException('Webhook signing secret not configured.');
+            }
+            $amount = VoiceHostStripe::amount($order);
+            $row = $this->model_extension_payment_stripe->getPayment($order_id);
+            if (!$row) {
+                if ((int)$order['order_status_id'] !== 0 || !(int)$this->config->get('payment_stripe_order_success_status_id')) {
+                    throw new RuntimeException('Order not payable.');
+                }
+                $row = $this->model_extension_payment_stripe->reserve($order, $live, $amount, $this->config->get('payment_stripe_order_success_status_id'));
+            }
+            if ((bool)$row['livemode'] !== $live || (int)$row['amount'] !== $amount ||
+                $row['currency'] !== strtolower($order['currency_code']) ||
+                (int)$row['store_id'] !== (int)$order['store_id']) {
+                throw new RuntimeException('Checkout changed; payment needs review.');
+            }
+            $client = $this->client($live);
+            if (empty($row['intent_id'])) {
+                // Stripe may prune idempotency keys after 24h. Never automatically
+                // create a second intent after an unresolved creation attempt.
+                if (time() - strtotime($row['created_at'] . ' UTC') >= 23 * 3600 ||
+                    $row['state'] !== 'creating' || (int)$order['order_status_id'] !== 0) {
+                    throw new RuntimeException('Unresolved payment creation.');
+                }
+                $intent = $client->paymentIntents->create(array(
+                    'amount' => (int)$row['amount'],
+                    'currency' => $row['currency'],
+                    // Endive (2026-09-30+) rejects writable payment_method_types.
+                    'allowed_payment_method_types' => array('card'),
+                    'capture_method' => 'automatic',
+                    'description' => 'OpenCart order #' . $order_id,
+                    'metadata' => array('vh_order_id' => (string)$order_id, 'vh_request_key' => $row['request_key'])
+                ), array('idempotency_key' => 'vh-oc-' . $row['request_key']));
+                $row = $this->model_extension_payment_stripe->bindIntent($order_id, $intent->id);
+            } else {
+                $intent = $client->paymentIntents->retrieve($row['intent_id']);
+            }
+            if ($this->reconcile($intent, $row, $order)) {
+                $this->json(array('success' => $this->successUrl()));
+            } elseif ($intent->status === 'processing') {
+                $this->json(array('pending' => true));
+            } elseif ($row['state'] === 'pending' && (int)$order['order_status_id'] === 0 &&
+                in_array($intent->status, array('requires_payment_method','requires_confirmation','requires_action'), true)) {
+                $this->json(array('client_secret' => $intent->client_secret));
+            } else {
+                throw new RuntimeException('Payment cannot be resumed.');
+            }
+        } catch (\Throwable $e) {
+            $this->logFailure('prepare', $e, $order_id);
+            $this->json(array('error' => 'Unable to initialise payment. If you have already paid, do not place another order; contact us.'), 503);
+        } finally {
+            if ($lock !== null) {
+                $this->model_extension_payment_stripe->unlock($lock);
+            }
+        }
+    }
 
-			// get order info
-			$this->load->model('checkout/order');
-			$order_info = $this->model_checkout_order->getOrder($this->session->data['order_id']);
+    private function checkSessionPayment() {
+        $this->models();
+        $order = $this->sessionOrder();
+        $lock = $this->model_extension_payment_stripe->lock($order['order_id']);
+        try {
+            $order = $this->sessionOrder();
+            $row = $this->model_extension_payment_stripe->getPayment($order['order_id']);
+            if (!$row || !$row['intent_id']) {
+                throw new RuntimeException('Payment not found.');
+            }
+            $intent = $this->client((bool)$row['livemode'])->paymentIntents->retrieve($row['intent_id']);
+            return $this->reconcile($intent, $row, $order) ? 'paid' : $intent->status;
+        } finally {
+            $this->model_extension_payment_stripe->unlock($lock);
+        }
+    }
 
-			if(empty($order_info)){
-				$this->model_extension_payment_stripe->log(__FILE__, __LINE__, "Order Data ", $this->order_info);
-				throw new Exception("Your order seems lost before payment. We did not charge your payment. Please contact administrator for more information.");
-			}
+    public function status() {
+        try {
+            $this->authorizePost();
+            $status = $this->checkSessionPayment();
+            if ($status === 'paid') {
+                $this->json(array('success' => $this->successUrl()));
+            } elseif ($status === 'requires_payment_method') {
+                $this->json(array('error' => 'Payment was not completed. You may retry on this checkout.', 'retry' => true));
+            } else {
+                $this->json(array('pending' => true));
+            }
+        } catch (\Throwable $e) {
+            $this->logFailure('status', $e);
+            $this->json(array('error' => 'Payment status could not be verified. Do not pay again until confirmed.'), 503);
+        }
+    }
 
-			// Create the PaymentIntent
-			if (isset($json_obj->payment_method_id)) {
+    // Stripe.js return URL: never trust query-string intent IDs or redirect_status.
+    public function complete() {
+        try {
+            if (!empty($this->session->data['order_id']) &&
+                (string)$this->session->data['order_id'] === (string)($this->request->get['order_id'] ?? '') &&
+                $this->checkSessionPayment() === 'paid') {
+                $this->response->redirect($this->successUrl());
+                return;
+            }
+        } catch (\Throwable $e) {
+            $this->logFailure('complete', $e);
+        }
+        $this->response->addHeader('Cache-Control: no-store');
+        $this->response->addHeader('Referrer-Policy: no-referrer');
+        $this->response->addHeader('Content-Type: text/plain; charset=utf-8');
+        $this->response->setOutput('Payment has not yet been verified. Please contact us before placing another order. If payment succeeded, our Stripe webhook will reconcile it.');
+    }
 
-				// amount to charge for the order
-				$amount = $this->currency->format($order_info['total'], $order_info['currency_code'], $order_info['currency_value'], false);
-
-				// multiple by 100 to get value in cents
-				$amount = $amount * 100;
-
-				// Create the PaymentIntent
-				$intent = \Stripe\PaymentIntent::create(array(
-					'payment_method' => $json_obj->payment_method_id,
-					'amount' => $amount,
-					'currency' => strtolower($order_info['currency_code']),
-					'confirmation_method' => 'manual',
-					'confirm' => true,
-					'description' => "Charge for Order #".$order_info['order_id'],
-					'shipping' => array(
-										'name' => $order_info['shipping_firstname'] . ' ' . $order_info['shipping_lastname'],
-										'address' => array(
-											'line1'	=> $order_info['shipping_address_1'],
-											'line2'	=> $order_info['shipping_address_2'],
-											'city'	=> $order_info['shipping_city'],
-											'state'	=> $order_info['shipping_zone'],
-											'postal_code' => $order_info['shipping_postcode'],
-											'country' => $order_info['shipping_iso_code_2'],
-										)
-									),
-					'metadata' => array(
-										'OrderId' => $order_info['order_id'],
-										'FirstName' => $order_info['payment_firstname'],
-										'LastName' => $order_info['payment_lastname'],
-										'Address' => $order_info['payment_address_1'] . ', ' . $order_info['payment_address_2'],
-										'City' => $order_info['payment_city'],
-										'Province' => $order_info['payment_zone'],
-										'PostalCode' => $order_info['payment_postcode'],
-										'Country' => $order_info['payment_iso_code_2'],
-										'Email' => $order_info['email'],
-										'Phone' => $order_info['telephone'],
-									),
-				));
-			}
-
-			// else if payment intent id sent from client side (stripe UI)
-			// then retrieve the intent and charge it
-			else if (isset($json_obj->payment_intent_id)) {
-				$intent = \Stripe\PaymentIntent::retrieve(
-					 $json_obj->payment_intent_id
-				);
-				$intent->confirm();
-			}
-
-			if(!empty($intent)) {
-
-				// check if intent required any further action
-				if (($intent->status == 'requires_action' || $intent->status == 'requires_source_action') &&
-				$intent->next_action->type == 'use_stripe_sdk') {
-					// Tell the client to handle the action
-					$json = array(
-						'requires_action' => true,
-						'payment_intent_client_secret' => $intent->client_secret
-					);
-				}
-
-				// payment is success, no further action required
-				else if ($intent->status == 'succeeded') {
-					// The payment didn’t need any additional actions and completed!
-					// Handle post-payment fulfillment
-
-					// charge this customer and update order accordingly
-					$charge_result = $this->chargeAndUpdateOrder($intent, $order_info);
-
-					// set redirect to success or failure page as per payment charge status
-					if($charge_result) {
-						$json = array('success' => $this->url->link('checkout/success', '', true));
-					} else {
-						$json = array('error' => 'Payment could not be completed. Please try again.');
-					}
-
-				} else {
-					// Unexpected Payment Intent Status
-					$json = array('error' => 'Invalid PaymentIntent Status ('.$intent->status.')');
-				}
-			}
-
-		} catch (\Stripe\Error\Base $e) {
-			// Display error on client
-			$json = array('error' => $e->getMessage());
-			
-			$this->model_extension_payment_stripe->log($e->getFile(), $e->getLine(), "Stripe Exception caught in confirm() method", $e->getMessage());
-
-		} catch (\Exception $e) {
-			$json = array('error' => $e->getMessage());
-
-			$this->model_extension_payment_stripe->log($e->getFile(), $e->getLine(), "Exception caught in confirm() method", $e->getMessage());
-
-		}
-		
-		$this->response->addHeader('Content-Type: application/json');
-		$this->response->setOutput(json_encode($json));
-		return;
-	}
-
-
-	/**
-	 * this method charges the source and update order accordingly
-	 * @returns boolean
-	 */
-	private function chargeAndUpdateOrder($intent, $order_info){
-
-		if(isset($intent->id)) {
-
-			// insert stripe order
-			$message = 'Payment Intent ID: '.$intent->id. PHP_EOL .'Status: '. $intent->status;
-
-			$this->load->model('checkout/order');
-
-			// update order statatus & addOrderHistory
-			// paid will be true if the charge succeeded, or was successfully authorized for later capture.
-			if($intent->status == "succeeded") {
-				$this->model_checkout_order->addOrderHistory($order_info['order_id'], $this->config->get('payment_stripe_order_success_status_id'), $message, false);
-			} else {
-				$this->model_checkout_order->addOrderHistory($order_info['order_id'], $this->config->get('payment_stripe_order_failed_status_id'), $message, false);
-			}
-			
-			// charge completed successfully
-			return true;
-		
-		} else {
-			// charge could not be completed
-			return false;
-		}
-	}
-
-	private function initStripe() {
-		$this->load->library('stripe');
-		if($this->config->get('payment_stripe_environment') == 'live' || (isset($this->request->request['livemode']) && $this->request->request['livemode'] == "true")) {
-			$stripe_secret_key = $this->config->get('payment_stripe_live_secret_key');
-		} else {
-			$stripe_secret_key = $this->config->get('payment_stripe_test_secret_key');
-		}
-
-		if($stripe_secret_key != '' && $stripe_secret_key != null) {
-			\Stripe\Stripe::setApiKey($stripe_secret_key);
-			return true;
-		}
-
-		$this->load->model('extension/payment/stripe');
-		$this->model_extension_payment_stripe->log(__FILE__, __LINE__, "Unable to load stripe libraries");
-		throw new Exception("Unable to load stripe libraries.");
-		// return false;
-	}
+    public function webhook() {
+        if (($this->request->server['REQUEST_METHOD'] ?? '') !== 'POST') {
+            $this->json(array('error' => 'POST required'), 400);
+            return;
+        }
+        $lock = null;
+        try {
+            $this->sdk();
+            $payload = file_get_contents('php://input');
+            $signature = (string)($this->request->server['HTTP_STRIPE_SIGNATURE'] ?? '');
+            $event = null;
+            foreach (array(false, true) as $live) {
+                $secret = (string)$this->config->get('payment_stripe_' . ($live ? 'live' : 'test') . '_webhook_secret');
+                if (strpos($secret, 'whsec_') !== 0) {
+                    continue;
+                }
+                try {
+                    $candidate = \Stripe\Webhook::constructEvent($payload, $signature, $secret, 300);
+                    if ((bool)$candidate->livemode === $live) {
+                        $event = $candidate;
+                        break;
+                    }
+                } catch (\UnexpectedValueException | \Stripe\Exception\SignatureVerificationException $e) {
+                    // Try the other configured environment.
+                }
+            }
+            if (!$event) {
+                $this->json(array('error' => 'Invalid signature'), 400);
+                return;
+            }
+            if ($event->type !== 'payment_intent.succeeded') {
+                $this->json(array('received' => true));
+                return;
+            }
+            $object = $event->data->object;
+            $this->models();
+            $row = $this->model_extension_payment_stripe->getByIntent($object->id);
+            if (!$row) {
+                // Other applications may share this Stripe account. Retry only
+                // if the event identifies a reserved payment from this module.
+                $candidate_id = (int)($object->metadata->vh_order_id ?? 0);
+                $candidate = $candidate_id ? $this->model_extension_payment_stripe->getPayment($candidate_id) : array();
+                if ($candidate && $candidate['request_key'] === (string)($object->metadata->vh_request_key ?? '')) {
+                    throw new RuntimeException('Payment binding not yet available.');
+                }
+                $this->json(array('received' => true));
+                return;
+            }
+            if ((bool)$row['livemode'] !== (bool)$event->livemode ||
+                (int)$row['store_id'] !== (int)$this->config->get('config_store_id')) {
+                throw new RuntimeException('Webhook environment mismatch.');
+            }
+            $lock = $this->model_extension_payment_stripe->lock($row['order_id']);
+            $row = $this->model_extension_payment_stripe->getPayment($row['order_id']);
+            $order = $this->model_checkout_order->getOrder($row['order_id']);
+            $intent = $this->client((bool)$row['livemode'])->paymentIntents->retrieve($row['intent_id']);
+            if (!$this->reconcile($intent, $row, $order)) {
+                throw new RuntimeException('Payment not yet succeeded.');
+            }
+            $this->json(array('received' => true));
+        } catch (\Throwable $e) {
+            $this->logFailure('webhook', $e);
+            $this->json(array('error' => 'Reconciliation unavailable'), 503);
+        } finally {
+            if ($lock !== null) {
+                $this->model_extension_payment_stripe->unlock($lock);
+            }
+        }
+    }
 }
