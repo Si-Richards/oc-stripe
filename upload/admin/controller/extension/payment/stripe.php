@@ -1,5 +1,12 @@
 <?php
+require_once DIR_SYSTEM . 'library/voicehost_stripe.php';
 class ControllerExtensionPaymentStripe extends Controller {
+	public function install() {
+		VoiceHostStripe::install($this->db);
+	}
+	// Preserve the payment ledger on uninstall for financial reconciliation.
+	public function uninstall() { }
+
 	private $error = array();
 
 	public function index() {
@@ -11,6 +18,7 @@ class ControllerExtensionPaymentStripe extends Controller {
 		$this->load->model('setting/setting');
 
 		if (($this->request->server['REQUEST_METHOD'] == 'POST') && $this->validate()) {
+			VoiceHostStripe::install($this->db);
 			$this->model_setting_setting->editSetting('payment_stripe', $this->request->post);
 
 			$this->session->data['success'] = $this->language->get('text_success');
@@ -122,6 +130,11 @@ class ControllerExtensionPaymentStripe extends Controller {
 			$data['payment_stripe_debug'] = 0;
 		}
 
+		foreach (array('test', 'live') as $mode) {
+			$key = 'payment_stripe_' . $mode . '_webhook_secret';
+			$data[$key] = $this->request->post[$key] ?? $this->config->get($key) ?? '';
+		}
+
 		// populate errors
 		if (isset($this->error['warning'])) {
 			$data['error_warning'] = $this->error['warning'];
@@ -198,6 +211,19 @@ class ControllerExtensionPaymentStripe extends Controller {
 			$this->error['environment'] = $this->language->get('error_environment');
 		}
 
+		if (!in_array($this->request->post['payment_stripe_environment'] ?? '', array('test','live'), true)) {
+			$this->error['warning'] = 'Choose a valid Stripe environment.';
+		}
+		$mode = $this->request->post['payment_stripe_environment'] ?? 'test';
+		if (!empty($this->request->post['payment_stripe_status']) && in_array($mode, array('test','live'), true)) {
+			$prefix = 'payment_stripe_' . $mode . '_';
+			if (!preg_match('/^pk_' . $mode . '_/', trim($this->request->post[$prefix . 'public_key'] ?? '')) ||
+				!preg_match('/^(sk|rk)_' . $mode . '_/', trim($this->request->post[$prefix . 'secret_key'] ?? '')) ||
+				!preg_match('/^whsec_/', trim($this->request->post[$prefix . 'webhook_secret'] ?? '')) ||
+				!(int)($this->request->post['payment_stripe_order_success_status_id'] ?? 0)) {
+				$this->error['warning'] = 'To enable Stripe, provide matching environment keys, a webhook signing secret and a successful order status.';
+			}
+		}
 		return !$this->error;
 	}
 }

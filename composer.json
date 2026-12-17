@@ -1,0 +1,17 @@
+{
+  "name": "voicehost/opencart-stripe",
+  "description": "VoiceHost Stripe integration for OpenCart 3",
+  "type": "project",
+  "require": {
+    "php": "^8.1",
+    "ext-curl": "*",
+    "ext-json": "*",
+    "ext-mbstring": "*",
+    "stripe/stripe-php": "22.1.0"
+  },
+  "config": {
+    "sort-packages": true,
+    "allow-plugins": false,
+    "vendor-dir": "build/vendor"
+  }
+}
